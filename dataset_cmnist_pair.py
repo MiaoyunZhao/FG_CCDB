@@ -1,0 +1,167 @@
+"""
+Copyright (C) 2019 NVIDIA Corporation.  All rights reserved.
+Licensed under the CC BY-NC-SA 4.0 license
+(https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode).
+"""
+import os.path
+from PIL import Image
+
+import torch.utils.data as data
+import torch
+import torchvision
+# from style_aug import style_augmentation
+import numpy as np
+import pickle
+
+def add_imgs(imgs, outdir, nrow=8):
+    imgs = imgs / 2 + 0.5
+    imgs = torchvision.utils.make_grid(imgs, nrow=nrow, pad_value=1)
+    torchvision.utils.save_image(imgs, outdir, nrow=nrow, pad_value=1)
+
+
+def default_loader(path):
+    return Image.open(path).convert('RGB')
+
+
+def default_filelist_reader(filelist):
+    im_list = []
+    with open(filelist, 'r') as rf:
+        for line in rf.readlines():
+            im_path = line.strip()
+            im_list.append(im_path)
+    return im_list
+
+
+IMG_EXTENSIONS = [
+    '.jpg', '.JPG', '.jpeg', '.JPEG',
+    '.png', '.PNG', '.ppm', '.PPM', '.bmp', '.BMP',
+    '.tif', '.TIF', '.tiff', '.TIFF',
+]
+
+
+def is_image_file(filename):
+    return any(filename.endswith(extension) for extension in IMG_EXTENSIONS)
+
+
+def make_dataset(dir, s_l=None, max_dataset_size=float("inf")):
+    images = []
+    assert os.path.isdir(dir), '%s is not a valid directory' % dir
+
+    for root, _, fnames in sorted(os.walk(dir)):
+        if len(fnames)>0:
+            if s_l=='train':
+                if root.find('align')>=0 or root.find('conflict')>=0:
+                    for fname in fnames:
+                        if is_image_file(fname):
+                            path = root.replace('\\', '/')
+                            path = path.split('/')[-2] +'/'+ path.split('/')[-1] +'/'+ fname
+                            images.append(path)
+            elif s_l == 'val':
+                if root.find('valid')>=0:
+                    for fname in fnames:
+                        if is_image_file(fname):
+                            path = root.replace('\\', '/')
+                            path = path.split('/')[-1] +'/'+ fname
+                            images.append(path)
+            elif s_l == 'test':
+                    for fname in fnames:
+                        if is_image_file(fname):
+                            path = root.replace('\\', '/')
+                            path = path.split('/')[-1] +'/'+ fname
+                            images.append(path)
+
+    return images[:min(max_dataset_size, len(images))]
+
+
+class ImageLabelFilelist(data.Dataset):
+    def __init__(self,
+                 img_file='',
+                 pkl_file='',
+                 stage='',
+                 loader=default_loader,
+                 transform=None,
+                 half=None,
+                 sub_idx=None,
+                 update_g = False,
+                 majority_only=False,
+                 dname=''):
+        # self.pkl_file = pkl_file
+        self.stage = stage
+        self.img_file = img_file
+        self.loader = loader
+        self.im_list = make_dataset(self.img_file, s_l=self.stage)
+
+        if self.stage == 'train':
+            self.classes = sorted(list(set([path.split('/')[1] for path in self.im_list])))
+            self.class_to_idx = {self.classes[i]: i for i in range(len(self.classes))}
+            self.doms = sorted(list(set([path.split('_')[2].split('.')[0] for path in self.im_list])))
+            self.dom_to_idx = {self.doms[i]: i for i in range(len(self.doms))}
+
+            self.imgs = [(self.img_file + im_path.split(' ')[0], self.class_to_idx[im_path.split('/')[1]],
+                          self.dom_to_idx[im_path.split('_')[2].split('.')[0]]
+                          ) for im_path in self.im_list]
+        elif self.stage == 'val':
+            self.classes = sorted(list(set([path.split('_')[1] for path in self.im_list])))
+            self.class_to_idx = {self.classes[i]: i for i in range(len(self.classes))}
+            self.doms = sorted(list(set([path.split('_')[2].split('.')[0] for path in self.im_list])))
+            self.dom_to_idx = {self.doms[i]: i for i in range(len(self.doms))}
+
+            self.imgs = [(self.img_file + im_path.split(' ')[0], self.class_to_idx[im_path.split('_')[1]],
+                          self.dom_to_idx[im_path.split('_')[2].split('.')[0]]
+                          ) for im_path in self.im_list]
+        elif self.stage == 'test':
+            self.classes = sorted(list(set([path.split('/')[0] for path in self.im_list])))
+            self.class_to_idx = {self.classes[i]: i for i in range(len(self.classes))}
+            self.doms = sorted(list(set([path.split('_')[2].split('.')[0] for path in self.im_list])))
+            self.dom_to_idx = {self.doms[i]: i for i in range(len(self.doms))}
+
+            self.imgs = [(self.img_file + im_path.split(' ')[0], self.class_to_idx[im_path.split('/')[0]],
+                          self.dom_to_idx[im_path.split('_')[2].split('.')[0]]
+                          ) for im_path in self.im_list]
+
+        self.transform = transform
+        self.n_classes = len(self.classes)
+        self.n_groups = self.n_classes
+        if not half is None:
+            self.imgs = [tmp for tmp in self.imgs if np.random.rand()<half]
+        if sub_idx is not None:
+            self.imgs = [self.imgs[tmp] for tmp in sub_idx]
+
+        self.y_array = np.array([tmp[1] for tmp in self.imgs])
+        self.group_array = np.array([tmp[2] for tmp in self.imgs])
+        ''' majority '''
+        if majority_only:
+            ind = np.where(self.y_array == self.group_array)[0]
+            self.group_array = self.group_array[ind]
+            self.y_array = self.y_array[ind]
+            self.imgs = [self.imgs[i] for i in ind]
+
+        ''' for random pair select '''
+        self.check_id = {}
+        for iii in range(self.n_groups):
+            idx = np.where(self.group_array != iii)[0]
+            self.check_id.update({'%d'%iii:idx})
+
+        self.y_counts = torch.tensor([(self.y_array==i).sum() for i in range(self.n_classes)])
+        self.update_g = update_g
+        print('Data loader')
+        print("\tNumber of classes: %d" % (self.n_classes))
+
+    def __getitem__(self, index):
+
+        im_path, y0, g0 = self.imgs[index]
+        img0 = self.loader(im_path)
+
+        # idx1 = np.where(self.group_array != g0)[0]
+        # idx1 = np.random.choice(idx1)
+        idx1 = np.random.choice(self.check_id['%d' % g0])
+        im_path, y1, g1 = self.imgs[idx1]
+        img1 = self.loader(im_path)
+        if self.transform is not None:
+            img0 = self.transform(img0)
+            img1 = self.transform(img1)
+        return img0, y0, g0, img1, y1, g1, index
+
+    def __len__(self):
+        return len(self.imgs)
+
